@@ -1,7 +1,7 @@
 [project]
 name = "gpt-researcher-limecrawl"
-version = "0.1.0"
-description = "Limecrawl retriever for GPT Researcher: public posts, comments and video transcripts from Reddit, YouTube, TikTok, Threads and Bluesky."
+version = "0.2.0"
+description = "Limecrawl retriever for GPT Researcher: public data from TikTok, Instagram, YouTube, Reddit, X, Facebook, ad libraries, TikTok Shop, web search and more."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

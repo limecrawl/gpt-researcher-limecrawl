@@ -2,7 +2,7 @@ import pytest
 import requests
 
 import gpt_researcher_limecrawl as plugin
-from gpt_researcher_limecrawl import LimecrawlSearch
+from gpt_researcher_limecrawl import LimecrawlSearch, rows, tools
 
 REDDIT = "https://www.reddit.com/r/shoes/comments/1/flat_feet/"
 ANSWERS = {
@@ -23,6 +23,16 @@ ANSWERS = {
     "/v1/bluesky/search": {"posts": [{"uri": "at://did:plc:x/app.bsky.feed.post/3n5", "author": {"handle": "b.bsky.social"},
                                       "record": {"text": "Run", "createdAt": "2026-12-23T14:07:16Z"}, "likeCount": 8}]},
 }
+
+LISTED = """# Limecrawl
+- [Reddit Search](https://x/a): `GET /v1/reddit/search` — `query` (required), `sort`, `cursor` — 1 credit per request. Posts. More.
+- [TikTok Shop search](https://x/b): `GET /v1/tiktok/shop/search` — `query` (required), `page` — 1 credit per request. Products.
+- [TikTok Audience](https://x/c): `GET /v1/tiktok/audience` — `handle` (required) — 4 credits per request. Where followers are.
+- [TikTok Comments](https://x/d): `GET /v1/tiktok/videos/comments` — `url` (required), `cursor` — 1 credit per request. Comments.
+- [Facebook Marketplace search](https://x/e): `GET /v1/facebook/marketplace/search` — `query`, `lat`, `lng` — 1 credit per request. Items.
+- [TikTok Live room](https://x/f): `GET /v1/tiktok/live` — `room_id` (required) — 1 credit per request. A room.
+- [Requests Request status](https://x/g): `GET /v1/jobs/{job_id}`. The result of a request.
+"""
 
 
 class Answer:
@@ -47,9 +57,11 @@ def api(monkeypatch):
         calls.append(path)
         return special[path].pop(0) if special.get(path) else Answer(200, {"data": ANSWERS[path]})
 
-    for name in ("LIMECRAWL_PLATFORMS", "LIMECRAWL_READ", "LIMECRAWL_BASE_URL"):
+    for name in ("LIMECRAWL_PLATFORMS", "LIMECRAWL_READ", "LIMECRAWL_BASE_URL", "LIMECRAWL_MAX_CREDITS"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("LIMECRAWL_API_KEY", "secret-key")
+    monkeypatch.setattr(tools, "available", lambda: tools.parse(LISTED))
+    monkeypatch.setattr(tools, "_ask", lambda prompt: "no idea")  # so the default platforms are used
     monkeypatch.setattr(plugin.requests, "get", get)
     monkeypatch.setattr(plugin.time, "sleep", lambda _: None)
     return calls, special
@@ -69,15 +81,18 @@ def test_all_platforms_and_limit(api, monkeypatch):
     monkeypatch.setenv("LIMECRAWL_PLATFORMS", "threads, bluesky,nope")
     assert [r["href"] for r in LimecrawlSearch("run").search()] == [
         "https://www.threads.com/@a/post/1", "https://bsky.app/profile/b.bsky.social/post/3n5"]
-    assert len(LimecrawlSearch("run").search(max_results=1)) == 1
+    assert len(LimecrawlSearch("run").search(max_results=1)) == 2  # one from each
     assert LimecrawlSearch("run").search(max_results=0) == []
 
 
 def test_domains_choose_platforms(api):
-    assert LimecrawlSearch("x", query_domains=["https://www.reddit.com/r/a"]).platforms == ["reddit"]
-    only = LimecrawlSearch("flat feet site:tiktok.com")
-    assert (only.query, only.platforms) == ("flat feet", ["tiktok"])
-    assert LimecrawlSearch("x", query_domains=["notreddit.com"]).search() == [] and api[0] == []
+    def used(*domains, query="x"):
+        return [name for name, _ in LimecrawlSearch(query, query_domains=list(domains))._jobs(5)]
+
+    assert used("https://www.reddit.com/r/a") == ["reddit"]
+    assert used(query="x site:youtube.com") == ["youtube"]
+    assert used("example.com") == [] == used("notreddit.com")
+    assert LimecrawlSearch("shoes site:youtube.com").query == "shoes"
 
 
 def test_read_zero_skips_details(api, monkeypatch):
@@ -117,3 +132,83 @@ def test_no_key(api, monkeypatch):
 def test_deadline(api, monkeypatch):
     monkeypatch.setattr(plugin, "DEADLINE_SECONDS", 0)
     assert LimecrawlSearch("x").search() == [] and api[0] == []
+
+
+def choice(monkeypatch, answer):
+    monkeypatch.setattr(tools, "_ask", lambda prompt: answer)
+
+
+def test_tool_list_keeps_what_a_question_can_fill():
+    listed = tools.parse(LISTED)
+    assert sorted(listed) == ["/v1/facebook/marketplace/search", "/v1/reddit/search", "/v1/tiktok/audience",
+                              "/v1/tiktok/shop/search", "/v1/tiktok/videos/comments"]
+    assert listed["/v1/tiktok/audience"].credits == 4 and listed["/v1/reddit/search"].inputs == {"query"}
+
+
+def test_llm_choice_is_checked():
+    listed = tools.parse(LISTED)
+    answer = """Sure! [{"path": "/v1/tiktok/shop/search", "inputs": {"query": "lip gloss", "page": "9"}},
+      {"path": "/v1/made/up", "inputs": {"query": "x"}}, {"path": "/v1/tiktok/audience", "inputs": {"handle": "@nike"}},
+      {"path": "/v1/tiktok/videos/comments", "inputs": {"url": "https://invented.example"}}, "junk"]"""
+    calls = tools.checked(answer, "best lip gloss", listed)
+    assert [(c.tool.path, c.inputs) for c in calls] == [
+        ("/v1/tiktok/shop/search", {"query": "lip gloss"}), ("/v1/tiktok/audience", {"handle": "nike"})]
+    assert tools.checked("[{broken", "q", listed) == [] == tools.checked("", "q", listed)
+
+
+def test_link_tools_only_when_the_question_has_the_link(monkeypatch):
+    seen = []
+    monkeypatch.setattr(tools, "_ask", lambda prompt: seen.append(prompt) or
+                        '[{"path": "/v1/tiktok/videos/comments", "inputs": {"url": "https://www.tiktok.com/@a/video/1"}}]')
+    listed = tools.parse(LISTED)
+    assert tools.choose("what do people say", listed, "2026-01-01") == []
+    assert len(tools.choose("comments on https://www.tiktok.com/@a/video/1?", listed, "2026-01-01")) == 1
+    assert "videos/comments" not in seen[0] and "videos/comments" in seen[1]
+
+
+def test_chosen_tools_are_called(api, monkeypatch):
+    choice(monkeypatch, """[{"path": "/v1/tiktok/shop/search", "inputs": {"query": "lip gloss"}},
+                            {"path": "/v1/reddit/search", "inputs": {"query": "lip gloss"}}]""")
+    api[1]["/v1/tiktok/shop/search"] = [Answer(200, {"data": {"products": [
+        {"title": "Gloss", "sold_count": 7, "product_id": "1729481803227566104", "image": "https://x/y.jpg",
+         "seo_url": {"canonical_url": "https://shop.tiktok.com/us/pdp/gloss/1"}}]}})]
+    found = LimecrawlSearch("best lip gloss").search()
+    assert found[0]["href"] == "https://shop.tiktok.com/us/pdp/gloss/1" and found[0]["raw_content"] == "title: Gloss\nsold_count: 7"
+    assert found[1]["href"] == REDDIT and not [c for c in api[0] if "youtube" in c]
+
+
+def test_credit_limit(api, monkeypatch):
+    monkeypatch.setenv("LIMECRAWL_MAX_CREDITS", "3")
+    choice(monkeypatch, """[{"path": "/v1/tiktok/audience", "inputs": {"handle": "nike"}},
+                            {"path": "/v1/reddit/search", "inputs": {"query": "nike"}}]""")
+    LimecrawlSearch("who follows nike").search()
+    assert api[0] == ["/v1/reddit/search", "/v1/reddit/posts/comments"]
+
+
+def test_place_becomes_coordinates(api, monkeypatch):
+    choice(monkeypatch, """[{"path": "/v1/facebook/marketplace/search", "inputs": {"query": "sofa", "location": "Paris, France"}}]""")
+    api[1]["/v1/facebook/marketplace/location/search"] = [Answer(200, {"data": {"locations": [{"latitude": 48.8, "longitude": 2.3}]}})]
+    api[1]["/v1/facebook/marketplace/search"] = [Answer(200, {"data": {"listings": [
+        {"id": "5", "title": "Sofa", "url": "https://www.facebook.com/marketplace/item/5"}]}})]
+    assert LimecrawlSearch("used sofas in Paris").search()[0]["title"] == "Sofa"
+
+
+def test_llm_failure_uses_the_default_platforms(api, monkeypatch):
+    def broken(prompt):
+        raise RuntimeError("no model for secret-key")
+    monkeypatch.setattr(tools, "_ask", broken)
+    assert len(LimecrawlSearch("flat feet").search()) == 3
+
+
+def test_fixed_platforms_never_ask_the_llm(api, monkeypatch):
+    monkeypatch.setenv("LIMECRAWL_PLATFORMS", "bluesky")
+    monkeypatch.setattr(tools, "_ask", lambda prompt: pytest.fail("asked"))
+    assert len(LimecrawlSearch("run").search()) == 1
+
+
+def test_rows_of_a_profile_and_of_one_page():
+    profile = rows.rows({"data": {"user": {"username": "nike", "biography": "Just Do It.", "is_verified": True,
+                                           "bio_links": [{"url": "http://a.b"}]}}}, "/v1/instagram/profiles", 5)
+    assert profile[0]["href"] == "https://www.instagram.com/nike/" and "Just Do It." in profile[0]["raw_content"]
+    same = rows.rows({"ads": [{"url": "https://x/1", "body": "One"}, {"url": "https://x/1", "body": "Two"}]}, "/v1/a/b", 5)
+    assert len(same) == 1 and "Two" in same[0]["raw_content"]

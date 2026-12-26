@@ -1,4 +1,4 @@
-"""Limecrawl retriever for GPT Researcher: public posts, comments and video transcripts from social platforms."""
+"""Limecrawl retriever for GPT Researcher: public data from social, video, shopping, ad and search platforms."""
 
 from __future__ import annotations
 
@@ -8,11 +8,14 @@ import re
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from itertools import chain, zip_longest
 from typing import Any
 from urllib.parse import urljoin
 
 import requests
+
+from . import rows, tools
 
 try:
     from gpt_researcher.retrievers.base import BaseRetriever
@@ -21,59 +24,119 @@ except ImportError:  # the tests run without GPT Researcher
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_PLATFORMS = "reddit,youtube,tiktok"
+DEFAULT_PLATFORMS = "reddit,youtube,tiktok"  # when the LLM cannot choose
 DOMAINS = {
     "reddit": ("reddit.com",),
     "youtube": ("youtube.com", "youtu.be"),
     "tiktok": ("tiktok.com",),
     "threads": ("threads.com", "threads.net"),
     "bluesky": ("bsky.app",),
+    "instagram": ("instagram.com",),
+    "facebook": ("facebook.com",),
+    "x": ("x.com", "twitter.com"),
+    "pinterest": ("pinterest.com",),
+    "twitch": ("twitch.tv",),
+    "truthsocial": ("truthsocial.com",),
 }
+# Searches with a reader of their own, which also reads comments or transcripts.
+READERS = {
+    "/v1/reddit/search": "reddit",
+    "/v1/youtube/search": "youtube",
+    "/v1/tiktok/search/keyword": "tiktok",
+    "/v1/threads/search": "threads",
+    "/v1/bluesky/search": "bluesky",
+}
+READS_MORE = {"reddit", "youtube", "tiktok"}
 DEADLINE_SECONDS = 75  # one search, polling included
 MAX_COMMENTS = 15
 SITE_OPERATOR = re.compile(r"\bsite:(\S+)", re.IGNORECASE)
 
 
 class LimecrawlSearch(BaseRetriever):
-    """Searches the chosen platforms at the same time and returns text that needs no scraping."""
+    """Finds the Limecrawl tools that fit the question, calls them at the same time and returns their text."""
 
     requires_scraping = False
 
     def __init__(self, query: str, query_domains: list[str] | None = None, **_: Any) -> None:
-        domains = [*(query_domains or []), *SITE_OPERATOR.findall(query)]
+        self.domains = [*(query_domains or []), *SITE_OPERATOR.findall(query)]
         self.query = SITE_OPERATOR.sub("", query).strip()
-        self.platforms = _platforms(domains)
         self.api_key = os.environ.get("LIMECRAWL_API_KEY", "")
         self.base_url = os.environ.get("LIMECRAWL_BASE_URL", "https://api.limecrawl.com").rstrip("/")
-        self.read_per_platform = _read_per_platform()
+        self.read_per_platform = _number("LIMECRAWL_READ", 1, 0, 5)
+        self.max_credits = _number("LIMECRAWL_MAX_CREDITS", 6, 1, 100)
         self._deadline = 0.0
 
     def search(self, max_results: int = 7) -> list[dict[str, str]]:
+        """Up to `max_results` from each tool."""
         if not self.api_key:
             logger.warning("LIMECRAWL_API_KEY is not set; the limecrawl retriever returns no results.")
             return []
-        if max_results <= 0 or not self.query or not self.platforms:
+        if max_results <= 0 or not self.query:
+            return []
+        jobs = self._jobs(max_results)
+        if not jobs:
             return []
         self._deadline = time.monotonic() + DEADLINE_SECONDS
-        with ThreadPoolExecutor(len(self.platforms)) as pool:
-            found = list(pool.map(self._platform, self.platforms))
-        # One result from each platform in turn, so a small limit still covers all of them.
-        mixed = [item for item in chain.from_iterable(zip_longest(*found)) if item]
-        return mixed[:max_results]
+        with ThreadPoolExecutor(len(jobs)) as pool:
+            found = list(pool.map(lambda job: self._safely(*job)[:max_results], jobs))
+        # One result from each tool in turn, so a caller that keeps only the first few still covers all of them.
+        mixed: dict[str, dict[str, str]] = {}
+        for item in chain.from_iterable(zip_longest(*found)):
+            if item:
+                mixed.setdefault(item["href"], item)
+        return list(mixed.values())
 
-    def _platform(self, platform: str) -> list[dict[str, str]]:
-        readers: dict[str, Callable[[], list[dict[str, str]]]] = {
-            "reddit": self._reddit,
-            "youtube": self._youtube,
-            "tiktok": self._tiktok,
-            "threads": self._threads,
-            "bluesky": self._bluesky,
-        }
+    def _jobs(self, limit: int) -> list[tuple[str, Callable[[], list[dict[str, str]]]]]:
+        fixed = os.environ.get("LIMECRAWL_PLATFORMS")
+        calls = [] if fixed else self._chosen()
+        if not calls:
+            names = [n for n in _platforms(self.domains, fixed or DEFAULT_PLATFORMS) if n in READERS.values()]
+            return [(name, lambda name=name: self._reader(name, self.query)) for name in names]
+        jobs, left = [], self.max_credits
+        for call in calls:
+            reader = READERS.get(call.tool.path)
+            cost = call.tool.credits + (self.read_per_platform if reader in READS_MORE else 0) + ("location" in call.inputs)
+            if cost > left:
+                continue
+            left -= cost
+            if reader:
+                jobs.append((call.tool.path, lambda reader=reader, call=call: self._reader(reader, call.inputs["query"])))
+            else:
+                jobs.append((call.tool.path, lambda call=call: self._any(call, limit)))
+        logger.info("Limecrawl tools: %s", ", ".join(name for name, _ in jobs))
+        return jobs
+
+    def _chosen(self) -> list[tools.Call]:
+        """The LLM's choice, or nothing: the search then uses the default platforms."""
         try:
-            return readers[platform]()
-        except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as error:
-            logger.warning("Limecrawl %s search failed: %s", platform, _reason(error))
+            listed = tools.available()
+            if self.domains:
+                wanted = _platforms(self.domains, ",".join(DOMAINS))
+                listed = {path: tool for path, tool in listed.items() if tool.platform in wanted}
+            return tools.choose(self.query, listed, date.today().isoformat()) if listed else []
+        except Exception as error:  # noqa: BLE001 - LLM clients fail in their own ways, and the search must go on
+            logger.warning("Limecrawl could not choose tools (%s); using %s.", _reason(error), DEFAULT_PLATFORMS)
             return []
+
+    def _safely(self, name: str, job: Callable[[], list[dict[str, str]]]) -> list[dict[str, str]]:
+        try:
+            return job()
+        except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as error:
+            logger.warning("Limecrawl %s search failed: %s", name, _reason(error))
+            return []
+
+    def _reader(self, name: str, query: str) -> list[dict[str, str]]:
+        return getattr(self, f"_{name}")(query)
+
+    def _any(self, call: tools.Call, limit: int) -> list[dict[str, str]]:
+        """Any tool without a reader of its own."""
+        inputs: dict[str, Any] = dict(call.inputs)
+        if place := inputs.pop("location", None):
+            spot = (self._get("/v1/facebook/marketplace/location/search", query=place).get("locations") or [])[0:1]
+            if not spot:
+                return []
+            inputs |= {"lat": spot[0]["latitude"], "lng": spot[0]["longitude"]}
+        return rows.rows(self._get(call.tool.path, **inputs), call.tool.path, limit)
 
     def _get(self, path: str, **params: Any) -> dict[str, Any]:
         """One call. A slow one answers 202 with an address to read until the result is ready."""
@@ -112,7 +175,7 @@ class LimecrawlSearch(BaseRetriever):
             shaped = pool.map(lambda pair: one(pair[1], pair[0] < self.read_per_platform), enumerate(items))
             return [item for item in shaped if item]
 
-    def _reddit(self) -> list[dict[str, str]]:
+    def _reddit(self, query: str) -> list[dict[str, str]]:
         def one(post: dict[str, Any], read: bool) -> dict[str, str] | None:
             url = urljoin("https://www.reddit.com/", post["permalink"])
             text = [post.get("selftext") or ""]
@@ -129,63 +192,66 @@ class LimecrawlSearch(BaseRetriever):
             )
             return _result(url, post.get("title"), facts, text)
 
-        posts = self._get("/v1/reddit/search", query=self.query, trim="true").get("posts") or []
+        posts = self._get("/v1/reddit/search", query=query, trim="true").get("posts") or []
         return self._read([p for p in posts if not p.get("over_18")][:10], one)
 
-    def _youtube(self) -> list[dict[str, str]]:
+    def _youtube(self, query: str) -> list[dict[str, str]]:
         def one(video: dict[str, Any], read: bool) -> dict[str, str] | None:
             spoken = self._detail("/v1/youtube/videos/transcript", video["url"]) if read else {}
             text = spoken.get("transcript_only_text")
             # A search row is only a title, so a video without its transcript is no evidence.
             return _result(video["url"], video.get("title"), _views(video.get("viewCountInt")), [text]) if text else None
 
-        videos = self._get("/v1/youtube/search", query=self.query).get("videos") or []
-        return self._read(videos[: self.read_per_platform], one)
+        videos = self._get("/v1/youtube/search", query=query).get("videos") or []
+        # Not every video has a transcript, so look a little further than needed.
+        found: list[dict[str, str]] = []
+        for video in videos[: self.read_per_platform + 2]:
+            if len(found) < self.read_per_platform:
+                found += self._read([video], one)
+        return found
 
-    def _tiktok(self) -> list[dict[str, str]]:
+    def _tiktok(self, query: str) -> list[dict[str, str]]:
         def one(video: dict[str, Any], read: bool) -> dict[str, str] | None:
             url = f"https://www.tiktok.com/@{video['author']['uniqueId']}/video/{video['id']}"
             spoken = self._detail("/v1/tiktok/videos/transcript", url).get("transcript") if read else None
             views = (video.get("stats") or {}).get("playCount")
             return _result(url, video.get("desc"), _views(views), [f"Transcript: {spoken}" if spoken else ""])
 
-        found = self._get("/v1/tiktok/search/keyword", query=self.query).get("search_item_list") or []
+        found = self._get("/v1/tiktok/search/keyword", query=query).get("search_item_list") or []
         return self._read([v for v in found if not v.get("isAd")][:10], one)
 
-    def _threads(self) -> list[dict[str, str]]:
+    def _threads(self, query: str) -> list[dict[str, str]]:
         def one(post: dict[str, Any], _read: bool) -> dict[str, str] | None:
             text = (post.get("caption") or {}).get("text")
             facts = f"Threads, @{post['user']['username']}, {post.get('like_count') or 0} likes"
             return _result(post["url"], None, facts, [text]) if text else None
 
-        return self._read((self._get("/v1/threads/search", query=self.query).get("posts") or [])[:10], one)
+        return self._read((self._get("/v1/threads/search", query=query).get("posts") or [])[:10], one)
 
-    def _bluesky(self) -> list[dict[str, str]]:
+    def _bluesky(self, query: str) -> list[dict[str, str]]:
         def one(post: dict[str, Any], _read: bool) -> dict[str, str] | None:
             record, handle = post["record"], post["author"]["handle"]
             url = f"https://bsky.app/profile/{handle}/post/{post['uri'].rsplit('/', 1)[-1]}"
             facts = f"Bluesky, @{handle}, {(record.get('createdAt') or '')[:10]}, {post.get('likeCount') or 0} likes"
             return _result(url, None, facts, [record["text"]]) if record.get("text") else None
 
-        return self._read((self._get("/v1/bluesky/search", query=self.query, sort="top").get("posts") or [])[:10], one)
+        return self._read((self._get("/v1/bluesky/search", query=query, sort="top").get("posts") or [])[:10], one)
 
 
-def _platforms(domains: list[str]) -> list[str]:
-    chosen = [p.strip().lower() for p in os.environ.get("LIMECRAWL_PLATFORMS", DEFAULT_PLATFORMS).split(",")]
+def _platforms(domains: list[str], names: str) -> list[str]:
+    chosen = [p.strip().lower() for p in names.split(",")]
     known = list(dict.fromkeys(p for p in chosen if p in DOMAINS))
-    for name in set(chosen) - set(DOMAINS) - {""}:
-        logger.warning("Unknown platform in LIMECRAWL_PLATFORMS: %s", name)
     if not domains:
         return known
     hosts = [re.sub(r"^(https?://)?(www\.)?", "", d.strip(" ,").lower()).split("/")[0] for d in domains]
     return [p for p in known if any(h == d or h.endswith(f".{d}") for h in hosts for d in DOMAINS[p])]
 
 
-def _read_per_platform() -> int:
+def _number(name: str, default: int, low: int, high: int) -> int:
     try:
-        return min(max(int(os.environ.get("LIMECRAWL_READ", "1")), 0), 5)
+        return min(max(int(os.environ.get(name, default)), low), high)
     except ValueError:
-        return 1
+        return default
 
 
 def _retry_after(response: requests.Response) -> float:

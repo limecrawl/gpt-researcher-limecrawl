@@ -1,6 +1,16 @@
 # gpt-researcher-limecrawl
 
-A [GPT Researcher](https://github.com/assafelovic/gpt-researcher) retriever that reads what people say on social platforms: Reddit posts and comments, YouTube and TikTok transcripts, Threads and Bluesky posts. It uses the [Limecrawl](https://limecrawl.com) API and is maintained by Limecrawl.
+A [GPT Researcher](https://github.com/assafelovic/gpt-researcher) retriever for public data: posts, comments, video transcripts, profiles, ads, shop products, marketplace listings, news and web results. It uses the [Limecrawl](https://limecrawl.com) API and is maintained by Limecrawl.
+
+For each search, the LLM you already use in GPT Researcher picks up to 3 of about 130 Limecrawl tools:
+
+| Question | Tools it can pick |
+|---|---|
+| What ads is Nike running? | Meta Ad Library, TikTok ads |
+| Best-selling lip gloss | TikTok Shop search |
+| Is the Dyson Airwrap worth it? | Reddit and its comments, YouTube and TikTok transcripts |
+| Used Corolla prices in Chicago | Facebook Marketplace |
+| Latest news on the EU AI Act | News and web search |
 
 ## Install
 
@@ -16,20 +26,23 @@ Create a key at [limecrawl.com](https://limecrawl.com). Combine it with a web re
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `LIMECRAWL_PLATFORMS` | `reddit,youtube,tiktok` | Any of `reddit`, `youtube`, `tiktok`, `threads`, `bluesky` |
-| `LIMECRAWL_READ` | `1` | Results per platform read in depth (comments or transcript), 0 to 5 |
+| `LIMECRAWL_PLATFORMS` | not set | Set it to skip the choice and always search these: any of `reddit`, `youtube`, `tiktok`, `threads`, `bluesky` |
+| `LIMECRAWL_MAX_CREDITS` | `6` | The most credits one search may use |
+| `LIMECRAWL_READ` | `1` | Results of a Reddit, YouTube or TikTok search read in depth (comments or transcript), 0 to 5 |
 
-## What it returns
+## How it works
 
-- The text itself under `raw_content` (`requires_scraping = False`), with the link to the original post.
-- One result from each platform in turn, so a small limit still covers all of them.
-- YouTube videos only when their transcript could be read, because a title alone is no evidence. With `LIMECRAWL_READ=0` YouTube returns nothing.
-- `query_domains` and `site:` select the platforms, e.g. `reddit.com` searches Reddit only. Other domains return nothing.
-- A platform that fails is skipped and logged. It never stops the report.
+- The tool list comes from [limecrawl.com/llms.txt](https://limecrawl.com/llms.txt), so new tools appear without an update.
+- The choice is one short request (about 4,000 tokens) to your `FAST_LLM`. With a local model, give it a context of at least 8,000 tokens.
+- Every choice is checked: only real tools, only inputs they take, and never a link that your question does not contain.
+- If the LLM gives no usable choice, it searches Reddit, YouTube and TikTok.
+- Results carry their text under `raw_content` (`requires_scraping = False`) with a link to the source, up to `max_results` per tool.
+- `query_domains` and `site:` limit the tools to those sites, e.g. `reddit.com`. Domains outside the platforms Limecrawl covers return nothing.
+- A tool that fails is skipped and logged. It never stops the report.
 
 ## Cost
 
-Each platform searched costs one credit, and each result read in depth costs one more. With the defaults, one search query uses up to 6 credits. GPT Researcher makes several queries per report. Failed calls are not charged.
+Most calls cost one credit; reading comments or a transcript costs one more. One search uses up to 6 credits (`LIMECRAWL_MAX_CREDITS`), and GPT Researcher makes several searches per report. Failed calls are not charged.
 
 ### Free credits
 
@@ -38,7 +51,7 @@ New accounts start with 100 free credits. For 1,000 more, enter the code `GPTR10
 ## Limits
 
 - Public data only. Posts are opinions: check important claims against other sources.
-- Popularity figures are as shown at the time of the search.
+- The LLM can pick a tool that fits poorly. Set `LIMECRAWL_PLATFORMS` when you want the same sources every time.
 
 ## Development
 
